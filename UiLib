@@ -1,2 +1,1315 @@
 -- credits to StyearX for the source | he made the modded version of fluent
 -- we fixed some bugs we encountered and added more features
+local Bootstrap = {}
+
+local FLUENT_URL =
+    "https://github.com/StyearX/Fluent-Modded/releases/download/Fluent/FluentPro"
+local SAVE_MANAGER_URL =
+    "https://raw.githubusercontent.com/StyearX/Fluent-modded/main/Addons/SaveManager.lua"
+local INTERFACE_MANAGER_URL =
+    "https://raw.githubusercontent.com/StyearX/Fluent-modded/main/Addons/InterfaceManager.lua"
+local BRIDGE_FOLDER = "DiscordRobloxBridge"
+local BRIDGE_CONFIG = BRIDGE_FOLDER .. "/client-config.json"
+local BRIDGE_MESSAGE_LIMIT = 40
+local DEFAULT_BRIDGE_URL = ""
+local DEFAULT_BRIDGE_KEY = ""
+
+local function loadUrl(url)
+    local ok, result = pcall(function()
+        return loadstring(game:HttpGet(url))()
+    end)
+    return ok and result or nil
+end
+
+local function trim(value)
+    return tostring(value or ""):match("^%s*(.-)%s*$")
+end
+
+local function normalizeUrl(value)
+    return trim(value):gsub("/+$", "")
+end
+
+local function environment()
+    return type(getgenv) == "function" and getgenv() or _G
+end
+
+local function executorRequest()
+    local env = environment()
+    return env.request
+        or env.http_request
+        or (type(env.syn) == "table" and env.syn.request)
+        or (type(env.http) == "table" and env.http.request)
+end
+
+local DiscordBridge = {}
+DiscordBridge.__index = DiscordBridge
+
+function DiscordBridge.new(hub)
+    local env = environment()
+    local self = setmetatable({
+        Hub = hub,
+        Player = game:GetService("Players").LocalPlayer,
+        HttpService = game:GetService("HttpService"),
+        RequestFunction = executorRequest(),
+        Config = {
+            URL = normalizeUrl(env.DiscordBridgeURL),
+            Key = trim(env.DiscordBridgeAccessKey),
+        },
+        Messages = {},
+        Seen = {},
+        LatestId = 0,
+        CursorReady = false,
+        LastPoll = 0,
+        LastHealth = 0,
+        PollBusy = false,
+        HealthBusy = false,
+        Sending = false,
+        Destroyed = false,
+        Generation = 0,
+        DiscordReady = false,
+        ChannelValid = true,
+        Channel = "script-chat",
+        Status = "Connecting",
+        Draft = "",
+        URLId = hub.Id .. "_BridgeURL",
+        KeyId = hub.Id .. "_BridgeKey",
+    }, DiscordBridge)
+    self:LoadConfig()
+    if self.Config.URL == "" then
+        self.Config.URL = DEFAULT_BRIDGE_URL
+    end
+    if self.Config.Key == "" then
+        self.Config.Key = DEFAULT_BRIDGE_KEY
+    end
+    env.DiscordBridgeURL = self.Config.URL
+    env.DiscordBridgeAccessKey = self.Config.Key
+    self:SaveConfig()
+    return self
+end
+
+function DiscordBridge:LoadConfig()
+    if type(isfile) ~= "function"
+        or type(readfile) ~= "function"
+        or not isfile(BRIDGE_CONFIG)
+    then
+        return
+    end
+    local ok, saved = pcall(function()
+        return self.HttpService:JSONDecode(readfile(BRIDGE_CONFIG))
+    end)
+    if not ok or type(saved) ~= "table" then
+        return
+    end
+    if self.Config.URL == "" then
+        self.Config.URL = normalizeUrl(saved.URL)
+    end
+    if self.Config.Key == "" then
+        self.Config.Key = trim(saved.Key)
+    end
+end
+
+function DiscordBridge:SaveConfig()
+    if type(writefile) ~= "function" then
+        return false
+    end
+    if type(makefolder) == "function" then
+        pcall(makefolder, BRIDGE_FOLDER)
+    end
+    local ok = pcall(function()
+        writefile(
+            BRIDGE_CONFIG,
+            self.HttpService:JSONEncode(self.Config)
+        )
+    end)
+    return ok
+end
+
+function DiscordBridge:Request(method, path, body)
+    if self.Destroyed then
+        return false, "Bridge was destroyed"
+    end
+    if type(self.RequestFunction) ~= "function" then
+        self.RequestFunction = executorRequest()
+    end
+    if type(self.RequestFunction) ~= "function" then
+        return false, "Executor HTTP unavailable"
+    end
+    if self.Config.URL == "" or self.Config.Key == "" then
+        return false, "Bridge is not configured"
+    end
+
+    local requestData = {
+        Url = self.Config.URL .. path,
+        Method = method,
+        Headers = {
+            accept = "application/json",
+            ["content-type"] = "application/json",
+            ["x-bridge-secret"] = self.Config.Key,
+        },
+        Timeout = 12,
+    }
+    if body ~= nil then
+        requestData.Body = self.HttpService:JSONEncode(body)
+    end
+
+    local ok, response = pcall(self.RequestFunction, requestData)
+    if not ok or type(response) ~= "table" then
+        return false, tostring(response)
+    end
+
+    local code = tonumber(
+        response.StatusCode or response.Status or response.status_code
+    ) or 0
+    if code == 0 and response.Success == true then
+        code = 200
+    end
+    local decoded
+    local responseBody = response.Body or response.body or ""
+    if type(responseBody) == "table" then
+        decoded = responseBody
+    elseif type(responseBody) == "string" and responseBody ~= "" then
+        pcall(function()
+            decoded = self.HttpService:JSONDecode(responseBody)
+        end)
+    end
+    if code == 0
+        and type(decoded) == "table"
+        and decoded.ok == true
+    then
+        code = 200
+    end
+    if code < 200 or code >= 300 then
+        local message = type(decoded) == "table" and decoded.error
+            or response.StatusMessage
+            or response.Message
+            or ("HTTP " .. tostring(code))
+        return false, message, code
+    end
+    return true, decoded or {}, code
+end
+
+function DiscordBridge:SetStatus(status)
+    if self.Status == status
+        and self.StatusChannel == self.Channel
+        and self.StatusParagraph
+    then
+        return
+    end
+    self.Status = status
+    self.StatusChannel = self.Channel
+    if self.StatusParagraph then
+        if type(self.StatusParagraph.SetTitle) == "function" then
+            self.StatusParagraph:SetTitle("Bridge  |  " .. status)
+        end
+        if type(self.StatusParagraph.SetDesc) == "function" then
+            self.StatusParagraph:SetDesc("#" .. self.Channel)
+        end
+    end
+end
+
+function DiscordBridge:MediaLabel(message)
+    if type(message.media) ~= "table" then
+        return ""
+    end
+    local labels = {}
+    for _, item in ipairs(message.media) do
+        local kind = string.lower(
+            type(item) == "table"
+                    and tostring(item.kind or item.type or "media")
+                or tostring(item or "media")
+        )
+        labels[#labels + 1] = kind:find("gif") and "[GIF]"
+            or kind:find("image") and "[IMAGE]"
+            or "[MEDIA]"
+    end
+    return table.concat(labels, " ")
+end
+
+function DiscordBridge:Render()
+    local scroll = self.MessageScroll
+    if not scroll or not scroll.Parent then
+        return
+    end
+    local oldPosition = scroll.CanvasPosition.Y
+    local oldHeight = scroll.AbsoluteCanvasSize.Y
+    local viewHeight = scroll.AbsoluteWindowSize.Y
+    local followLatest = oldHeight <= viewHeight
+        or oldPosition + viewHeight >= oldHeight - 18
+    for _, child in ipairs(scroll:GetChildren()) do
+        if child.Name == "BridgeMessage"
+            or child.Name == "BridgeEmpty"
+        then
+            child:Destroy()
+        end
+    end
+
+    if #self.Messages == 0 then
+        local empty = Instance.new("TextLabel")
+        empty.Name = "BridgeEmpty"
+        empty.Size = UDim2.new(1, -10, 0, 32)
+        empty.BackgroundTransparency = 1
+        empty.Font = Enum.Font.Gotham
+        empty.Text = self.CursorReady
+                and "Waiting for new messages..."
+            or "Connecting to #script-chat..."
+        empty.TextColor3 = Color3.fromRGB(151, 160, 174)
+        empty.TextSize = 11
+        empty.LayoutOrder = 1
+        empty.Parent = scroll
+    end
+
+    for index, message in ipairs(self.Messages) do
+        local accent = message.source == "roblox"
+                and Color3.fromRGB(51, 222, 178)
+            or Color3.fromRGB(115, 132, 255)
+        local displayName = trim(message.displayName)
+        local username = trim(message.username)
+        local content = trim(message.content):gsub("[\r\n]+", " ")
+        local media = self:MediaLabel(message)
+        if media ~= "" then
+            content = content ~= "" and (content .. " " .. media) or media
+        end
+        if #content > 110 then
+            content = content:sub(1, 107) .. "..."
+        end
+
+        local row = Instance.new("Frame")
+        row.Name = "BridgeMessage"
+        row.Size = UDim2.new(1, -8, 0, 48)
+        row.BackgroundTransparency = 1
+        row.BorderSizePixel = 0
+        row.LayoutOrder = index + 1
+        row.Active = true
+        row.Parent = scroll
+
+        local line = Instance.new("Frame")
+        line.Size = UDim2.new(0, 2, 1, -10)
+        line.Position = UDim2.fromOffset(0, 5)
+        line.BackgroundColor3 = accent
+        line.BorderSizePixel = 0
+        line.Parent = row
+
+        local header = Instance.new("TextLabel")
+        header.Size = UDim2.new(1, -76, 0, 18)
+        header.Position = UDim2.fromOffset(9, 3)
+        header.BackgroundTransparency = 1
+        header.Font = Enum.Font.GothamBold
+        header.Text = (displayName ~= "" and displayName or "Unknown")
+            .. "  @"
+            .. (username ~= "" and username or "unknown")
+        header.TextColor3 = accent
+        header.TextSize = 10
+        header.TextXAlignment = Enum.TextXAlignment.Left
+        header.TextTruncate = Enum.TextTruncate.AtEnd
+        header.Parent = row
+
+        local time = Instance.new("TextLabel")
+        time.Size = UDim2.fromOffset(62, 18)
+        time.Position = UDim2.new(1, -66, 0, 3)
+        time.BackgroundTransparency = 1
+        time.Font = Enum.Font.Gotham
+        time.Text = trim(message.timeLabel) ~= ""
+                and trim(message.timeLabel)
+            or string.rep("-", 2) .. ":" .. string.rep("-", 2)
+        time.TextColor3 = Color3.fromRGB(139, 147, 159)
+        time.TextSize = 9
+        time.TextXAlignment = Enum.TextXAlignment.Right
+        time.Parent = row
+
+        local body = Instance.new("TextLabel")
+        body.Size = UDim2.new(1, -14, 0, 20)
+        body.Position = UDim2.fromOffset(9, 22)
+        body.BackgroundTransparency = 1
+        body.Font = Enum.Font.Gotham
+        body.Text = content ~= "" and content or "[empty message]"
+        body.TextColor3 = Color3.fromRGB(225, 229, 235)
+        body.TextSize = 10
+        body.TextXAlignment = Enum.TextXAlignment.Left
+        body.TextTruncate = Enum.TextTruncate.AtEnd
+        body.Parent = row
+    end
+
+    task.defer(function()
+        if self.Destroyed or not scroll.Parent then
+            return
+        end
+        local layout = scroll:FindFirstChildOfClass("UIListLayout")
+        local height = layout and layout.AbsoluteContentSize.Y or 0
+        scroll.CanvasSize = UDim2.fromOffset(0, height + 8)
+        local maximum = math.max(
+            0,
+            height - scroll.AbsoluteWindowSize.Y + 8
+        )
+        scroll.CanvasPosition = Vector2.new(
+            0,
+            followLatest and maximum or math.min(oldPosition, maximum)
+        )
+    end)
+end
+
+function DiscordBridge:AddMessage(message)
+    if type(message) ~= "table" then
+        return
+    end
+    local numericId = tonumber(message.id)
+    local seenKey = message.id ~= nil and tostring(message.id) or nil
+    if seenKey and self.Seen[seenKey] then
+        return
+    end
+    if seenKey then
+        self.Seen[seenKey] = true
+    end
+    if numericId then
+        self.LatestId = math.max(self.LatestId, numericId)
+    end
+    self.Messages[#self.Messages + 1] = message
+    while #self.Messages > BRIDGE_MESSAGE_LIMIT do
+        local removed = table.remove(self.Messages, 1)
+        if removed and removed.id ~= nil then
+            self.Seen[tostring(removed.id)] = nil
+        end
+    end
+    self:Render()
+end
+
+function DiscordBridge:Reset()
+    self.Generation = self.Generation + 1
+    self.LatestId = 0
+    self.CursorReady = false
+    self.DiscordReady = false
+    self.ChannelValid = true
+    self.LastPoll = 0
+    self.LastHealth = 0
+    self.PollBusy = false
+    self.HealthBusy = false
+    self.Sending = false
+    table.clear(self.Messages)
+    table.clear(self.Seen)
+    self:SetStatus("Connecting")
+    self:Render()
+end
+
+function DiscordBridge:Send()
+    if self.Sending then
+        return
+    end
+    local content = trim(
+        self.Composer and self.Composer.Text ~= ""
+                and self.Composer.Text
+            or self.Draft
+    )
+    if content == "" then
+        self.Hub:Notify(
+            "Bridge",
+            "Type a message first.",
+            "Warning",
+            3
+        )
+        return
+    end
+
+    self.Sending = true
+    self:SetStatus("Sending")
+    local generation = self.Generation
+    task.spawn(function()
+        local ok, result = self:Request("POST", "/api/messages", {
+            content = content,
+            displayName = self.Player.DisplayName,
+            username = self.Player.Name,
+            userId = tostring(self.Player.UserId),
+        })
+        if self.Destroyed or generation ~= self.Generation then
+            return
+        end
+        if ok then
+            self.CursorReady = true
+            if type(result) == "table"
+                and type(result.message) == "table"
+            then
+                self:AddMessage(result.message)
+            end
+            self.Draft = ""
+            if self.Composer and self.Composer.Parent then
+                self.Composer.Text = ""
+            end
+            self:SetStatus(
+                self.DiscordReady and "Connected" or "Bot offline"
+            )
+        else
+            self:SetStatus("Send failed")
+            self.Hub:Notify("Bridge", tostring(result), "Error", 3)
+        end
+        self.Sending = false
+    end)
+end
+
+function DiscordBridge:BuildChat(tab)
+    if self.ChatBuilt then
+        return
+    end
+    if not self.ChatSection then
+        self.ChatSection = tab:AddSection(
+            "Script Chat",
+            "solar/chat-round-bold"
+        )
+        self.StatusParagraph = self.ChatSection:AddParagraph({
+            Title = "Bridge  |  Connecting",
+            Content = "#script-chat",
+        })
+        self.ChatElement = self.ChatSection:AddParagraph({
+            Title = "Recent messages",
+            Content = "",
+        })
+    end
+    local element = self.ChatElement
+    if not element then
+        return
+    end
+    local panel = element.Frame
+    if not panel then
+        return
+    end
+    self.ChatBuilt = true
+    panel.Size = UDim2.new(1, 0, 0, 286)
+    panel.ClipsDescendants = true
+    panel.Active = true
+    if element.DescLabel then
+        element.DescLabel.Visible = false
+    end
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Name = "BridgeHistory"
+    scroll.Size = UDim2.new(1, -16, 1, -82)
+    scroll.Position = UDim2.fromOffset(8, 28)
+    scroll.BackgroundColor3 = Color3.fromRGB(15, 18, 23)
+    scroll.BackgroundTransparency = 0.38
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 3
+    scroll.ScrollBarImageColor3 = Color3.fromRGB(255, 82, 108)
+    scroll.CanvasSize = UDim2.new()
+    scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    scroll.ElasticBehavior = Enum.ElasticBehavior.Never
+    scroll.Active = true
+    scroll.Parent = panel
+    Instance.new("UICorner", scroll).CornerRadius = UDim.new(0, 5)
+    local padding = Instance.new("UIPadding", scroll)
+    padding.PaddingTop = UDim.new(0, 4)
+    padding.PaddingBottom = UDim.new(0, 4)
+    padding.PaddingLeft = UDim.new(0, 4)
+    padding.PaddingRight = UDim.new(0, 2)
+    local layout = Instance.new("UIListLayout", scroll)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Padding = UDim.new(0, 1)
+    self.MessageScroll = scroll
+
+    local composerBar = Instance.new("Frame")
+    composerBar.Name = "BridgeComposer"
+    composerBar.Size = UDim2.new(1, -16, 0, 38)
+    composerBar.Position = UDim2.new(0, 8, 1, -46)
+    composerBar.BackgroundTransparency = 1
+    composerBar.Active = true
+    composerBar.Parent = panel
+
+    local composer = Instance.new("TextBox")
+    composer.Name = "MessageBox"
+    composer.Size = UDim2.new(1, -76, 1, 0)
+    composer.BackgroundColor3 = Color3.fromRGB(17, 20, 26)
+    composer.BackgroundTransparency = 0.08
+    composer.BorderSizePixel = 0
+    composer.ClearTextOnFocus = false
+    composer.Font = Enum.Font.Gotham
+    composer.PlaceholderText = "Message #script-chat"
+    composer.PlaceholderColor3 = Color3.fromRGB(128, 137, 150)
+    composer.Text = ""
+    composer.TextColor3 = Color3.fromRGB(239, 242, 247)
+    composer.TextSize = 11
+    composer.TextXAlignment = Enum.TextXAlignment.Left
+    composer.TextTruncate = Enum.TextTruncate.AtEnd
+    composer.Parent = composerBar
+    Instance.new("UICorner", composer).CornerRadius = UDim.new(0, 5)
+    local composerPadding = Instance.new("UIPadding", composer)
+    composerPadding.PaddingLeft = UDim.new(0, 10)
+    composerPadding.PaddingRight = UDim.new(0, 8)
+    self.Composer = composer
+
+    local send = Instance.new("TextButton")
+    send.Name = "Send"
+    send.Size = UDim2.fromOffset(68, 38)
+    send.Position = UDim2.new(1, -68, 0, 0)
+    send.BackgroundColor3 = Color3.fromRGB(255, 82, 108)
+    send.BorderSizePixel = 0
+    send.Font = Enum.Font.GothamBold
+    send.Text = "SEND"
+    send.TextColor3 = Color3.new(1, 1, 1)
+    send.TextSize = 10
+    send.Active = true
+    send.Parent = composerBar
+    Instance.new("UICorner", send).CornerRadius = UDim.new(0, 5)
+
+    self.Hub:Connect(
+        composer:GetPropertyChangedSignal("Text"),
+        function()
+            if #composer.Text > 500 then
+                composer.Text = composer.Text:sub(1, 500)
+            end
+            self.Draft = composer.Text
+        end
+    )
+    self.Hub:Connect(composer.FocusLost, function(enterPressed)
+        if enterPressed then
+            self:Send()
+        end
+    end)
+    self.Hub:Connect(send.MouseButton1Click, function()
+        self:Send()
+    end)
+    self:Render()
+end
+
+function DiscordBridge:BuildSettings(tab)
+    if self.SettingsBuilt then
+        return
+    end
+    local section = tab:AddCollapsibleSection(
+        "Discord Bridge",
+        "solar/server-bold",
+        false
+    )
+    self.SettingsBuilt = true
+    section:AddParagraph({
+        Title = "Always connected",
+        Content = "Relays only #script-chat.",
+    })
+    section:AddInput(self.URLId, {
+        Title = "Bridge URL",
+        Icon = "solar/link-bold",
+        Placeholder = "https://...",
+        Default = self.Config.URL,
+        Finished = true,
+        Description = "Cloudflare tunnel or local relay URL.",
+        Callback = self.Hub:Callback(function(value)
+            self.Config.URL = normalizeUrl(value)
+            environment().DiscordBridgeURL = self.Config.URL
+            self:SaveConfig()
+            self:Reset()
+        end),
+    })
+    section:AddInput(self.KeyId, {
+        Title = "Access key",
+        Icon = "solar/key-minimalistic-bold",
+        Placeholder = "Bridge access key",
+        Default = self.Config.Key,
+        Finished = true,
+        Description = "Saved only in the executor workspace.",
+        Callback = self.Hub:Callback(function(value)
+            self.Config.Key = trim(value)
+            environment().DiscordBridgeAccessKey = self.Config.Key
+            self:SaveConfig()
+            self:Reset()
+        end),
+    })
+    section:AddButton({
+        Title = "Reconnect",
+        Icon = "solar/restart-bold",
+        Callback = self.Hub:Callback(function()
+            self:Reset()
+        end),
+    })
+end
+
+function DiscordBridge:CheckHealth(initial)
+    if self.HealthBusy then
+        return
+    end
+    self.HealthBusy = true
+    local generation = self.Generation
+    task.spawn(function()
+        local ok, health, code = self:Request("GET", "/api/health")
+        if self.Destroyed or generation ~= self.Generation then
+            return
+        end
+        self.HealthBusy = false
+        if not ok or type(health) ~= "table" then
+            if code == 401 then
+                self:SetStatus("Bad key")
+            elseif code == 429 then
+                self:SetStatus("Rate limited")
+            else
+                self:SetStatus("Offline")
+            end
+            return
+        end
+        if health.channelName then
+            self.Channel = trim(health.channelName):gsub("^#", "")
+        end
+        self.ChannelValid = string.find(
+            string.lower(self.Channel),
+            "script-chat",
+            1,
+            true
+        ) ~= nil
+        if not self.ChannelValid then
+            self.CursorReady = false
+            self:SetStatus("Wrong channel")
+            return
+        end
+        self.DiscordReady = health.discordReady == true
+        local serverLatest = tonumber(health.latestId) or 0
+        if initial then
+            self.LatestId = serverLatest
+            self.CursorReady = true
+            table.clear(self.Messages)
+            table.clear(self.Seen)
+            self:Render()
+        elseif serverLatest < self.LatestId then
+            self.LatestId = 0
+            table.clear(self.Messages)
+            table.clear(self.Seen)
+            self:Render()
+        end
+        self:SetStatus(
+            self.DiscordReady and "Connected" or "Bot offline"
+        )
+    end)
+end
+
+function DiscordBridge:Poll()
+    if self.PollBusy then
+        return
+    end
+    self.PollBusy = true
+    local generation = self.Generation
+    task.spawn(function()
+        local ok, result, code = self:Request(
+            "GET",
+            "/api/messages?after="
+                .. tostring(self.LatestId)
+                .. "&limit=50"
+        )
+        if self.Destroyed or generation ~= self.Generation then
+            return
+        end
+        self.PollBusy = false
+        if ok and type(result) == "table" then
+            local messages = type(result.messages) == "table"
+                    and result.messages
+                or {}
+            for _, message in ipairs(messages) do
+                self:AddMessage(message)
+            end
+            self:SetStatus(
+                self.DiscordReady and "Connected" or "Bot offline"
+            )
+        elseif code == 401 then
+            self:SetStatus("Bad key")
+        elseif code == 429 then
+            self:SetStatus("Rate limited")
+        else
+            self:SetStatus("Offline")
+        end
+    end)
+end
+
+function DiscordBridge:Update(now)
+    if self.Destroyed then
+        return
+    end
+    if self.Config.URL == "" or self.Config.Key == "" then
+        self:SetStatus("Not configured")
+        return
+    end
+    if type(self.RequestFunction) ~= "function" then
+        self.RequestFunction = executorRequest()
+        if type(self.RequestFunction) ~= "function" then
+            self:SetStatus("HTTP unavailable")
+            return
+        end
+    end
+    if not self.CursorReady then
+        if now - self.LastHealth >= 1 then
+            self.LastHealth = now
+            self:CheckHealth(true)
+        end
+        return
+    end
+    if now - self.LastHealth >= 10 then
+        self.LastHealth = now
+        self:CheckHealth(false)
+    end
+    if now - self.LastPoll >= 1.15 then
+        self.LastPoll = now
+        self:Poll()
+    end
+end
+
+function DiscordBridge:Destroy()
+    self.Destroyed = true
+    self.Generation = self.Generation + 1
+    self.PollBusy = false
+    self.HealthBusy = false
+    self.Sending = false
+    table.clear(self.Messages)
+    table.clear(self.Seen)
+end
+
+local function isAcrylicPlane(instance)
+    if not instance:IsA("BasePart")
+        or instance.Name ~= "Body"
+        or instance.Material ~= Enum.Material.Glass
+        or not instance.Anchored
+        or instance.CanCollide
+        or instance.CastShadow
+        or instance.Transparency < 0.97
+        or instance.Color.R > 0.01
+        or instance.Color.G > 0.01
+        or instance.Color.B > 0.01
+        or instance.Size.Z > 0.01
+    then
+        return false
+    end
+
+    local mesh = instance:FindFirstChildOfClass("SpecialMesh")
+    return mesh ~= nil
+        and mesh.MeshType == Enum.MeshType.Brick
+        and math.abs(mesh.Scale.Z) < 0.001
+end
+
+local function isAcrylicDepthOfField(instance)
+    return instance:IsA("DepthOfFieldEffect")
+        and instance.Name == "DepthOfField"
+        and math.abs(instance.FarIntensity) < 0.001
+        and math.abs(instance.InFocusRadius - 0.1) < 0.001
+        and math.abs(instance.NearIntensity - 1) < 0.001
+end
+
+function Bootstrap.CleanupAcrylicArtifacts()
+    local workspaceService = game:GetService("Workspace")
+    local lighting = game:GetService("Lighting")
+    local emptyFolders = {}
+    local removed = 0
+
+    for _, instance in ipairs(workspaceService:GetDescendants()) do
+        if isAcrylicPlane(instance) then
+            local parent = instance.Parent
+            instance:Destroy()
+            removed = removed + 1
+
+            if parent
+                and parent:IsA("Folder")
+                and parent.Name == "Folder"
+                and parent.Parent
+                and parent.Parent:IsA("Camera")
+            then
+                emptyFolders[parent] = true
+            end
+        end
+    end
+
+    for folder in pairs(emptyFolders) do
+        if folder.Parent and #folder:GetChildren() == 0 then
+            folder:Destroy()
+        end
+    end
+
+    for _, effect in ipairs(lighting:GetChildren()) do
+        if isAcrylicDepthOfField(effect) then
+            effect:Destroy()
+            removed = removed + 1
+        end
+    end
+
+    return removed
+end
+
+local function registerRinnTheme(Fluent)
+    Fluent:RegisterCustomTheme("Rinn", {
+        Accent = Color3.fromRGB(255, 82, 108),
+        AcrylicMain = Color3.fromRGB(17, 19, 24),
+        AcrylicBorder = Color3.fromRGB(74, 81, 94),
+        AcrylicGradient = ColorSequence.new(
+            Color3.fromRGB(22, 25, 31),
+            Color3.fromRGB(12, 14, 18)
+        ),
+        AcrylicNoise = 0.72,
+        TitleBarLine = Color3.fromRGB(69, 76, 90),
+        Tab = Color3.fromRGB(25, 28, 35),
+        Element = Color3.fromRGB(27, 31, 38),
+        ElementBorder = Color3.fromRGB(63, 70, 82),
+        InElementBorder = Color3.fromRGB(94, 103, 119),
+        ElementTransparency = 0.82,
+        ToggleSlider = Color3.fromRGB(46, 51, 61),
+        ToggleToggled = Color3.fromRGB(255, 82, 108),
+        SliderRail = Color3.fromRGB(48, 55, 66),
+        DropdownFrame = Color3.fromRGB(23, 26, 32),
+        DropdownHolder = Color3.fromRGB(14, 16, 20),
+        DropdownBorder = Color3.fromRGB(64, 72, 85),
+        DropdownOption = Color3.fromRGB(29, 33, 41),
+        Keybind = Color3.fromRGB(29, 33, 41),
+        Input = Color3.fromRGB(19, 22, 28),
+        InputFocused = Color3.fromRGB(12, 14, 18),
+        InputIndicator = Color3.fromRGB(70, 205, 255),
+        Dialog = Color3.fromRGB(16, 18, 23),
+        DialogHolder = Color3.fromRGB(12, 14, 18),
+        DialogHolderLine = Color3.fromRGB(65, 72, 84),
+        DialogButton = Color3.fromRGB(27, 31, 38),
+        DialogButtonBorder = Color3.fromRGB(70, 78, 91),
+        DialogBorder = Color3.fromRGB(70, 78, 91),
+        DialogInput = Color3.fromRGB(19, 22, 28),
+        DialogInputLine = Color3.fromRGB(70, 205, 255),
+        Text = Color3.fromRGB(241, 244, 248),
+        SubText = Color3.fromRGB(160, 169, 181),
+        Hover = Color3.fromRGB(39, 45, 55),
+        HoverChange = 0.04,
+        ShineEnabled = false,
+    })
+end
+
+function Bootstrap.Start(config)
+    config = config or {}
+
+    local env = environment()
+    local localPlayer = game:GetService("Players").LocalPlayer
+    local coreGui = game:GetService("CoreGui")
+    local playerGui = localPlayer:WaitForChild("PlayerGui")
+    local id = tostring(config.Id or "Shared")
+    local stateKey = "RinnsHub_" .. id
+    local previous = env[stateKey]
+    local Fluent = assert(loadUrl(config.FluentURL or FLUENT_URL),
+        "Rinn's Hub: Fluent Modded failed to load")
+
+    if type(previous) == "table" and type(previous.Unload) == "function" then
+        pcall(previous.Unload, previous)
+    end
+
+    local staleGuis = {}
+    for _, root in ipairs({ coreGui, playerGui }) do
+        for _, instance in ipairs(root:GetDescendants()) do
+            if instance:IsA("ScreenGui")
+                and instance:GetAttribute("RinnsHubOwner") == id
+            then
+                staleGuis[#staleGuis + 1] = instance
+            end
+        end
+    end
+    for _, gui in ipairs(staleGuis) do
+        gui:Destroy()
+    end
+
+    Bootstrap.CleanupAcrylicArtifacts()
+
+    registerRinnTheme(Fluent)
+
+    local window = Fluent:CreateWindow({
+        Title = config.Title or "Rinn's Hub",
+        SubTitle = config.SubTitle or "",
+        Version = config.Version or "1.0",
+        TabWidth = config.TabWidth or 142,
+        Size = config.Size or UDim2.fromOffset(600, 510),
+        Acrylic = false,
+        Theme = config.Theme or "Rinn",
+        MinimizeKey = config.MinimizeKey or Enum.KeyCode.RightControl,
+        Search = config.Search ~= false,
+        Icons = config.Icons or "solar/shield-bold",
+        UserInfoTop = config.UserInfoTop ~= false,
+        UserInfoTitle = config.UserInfoTitle or localPlayer.DisplayName,
+        UserInfoSubtitle = config.UserInfoSubtitle or ("@" .. localPlayer.Name),
+        UserInfoColor = config.UserInfoColor,
+    })
+
+    local hub = {
+        Fluent = Fluent,
+        Window = window,
+        Tabs = {},
+        Id = id,
+        Options = Fluent.Options,
+        Connections = {},
+        CleanupCallbacks = {},
+        FixedDropdowns = {},
+        OwnedGUIs = {},
+        OwnedGUISet = {},
+        SettingsBuilt = false,
+        Unloaded = false,
+    }
+
+    local guiParent = config.GuiParent or playerGui
+
+    local function ownGui(gui)
+        if typeof(gui) ~= "Instance" or not gui:IsA("ScreenGui") then
+            return nil
+        end
+        if gui.Parent ~= guiParent then
+            gui.Parent = guiParent
+        end
+        gui:SetAttribute("RinnsHubOwner", id)
+        if not hub.OwnedGUISet[gui] then
+            hub.OwnedGUISet[gui] = true
+            hub.OwnedGUIs[#hub.OwnedGUIs + 1] = gui
+        end
+        return gui
+    end
+
+    for _, key in ipairs({ "GUI", "PopupGUI", "ScrollGUI" }) do
+        local gui = ownGui(Fluent[key])
+        if gui then
+            hub[key] = gui
+        end
+    end
+
+    local inputService = game:GetService("UserInputService")
+
+    local function connect(signal, callback)
+        local connection = signal:Connect(callback)
+        hub.Connections[#hub.Connections + 1] = connection
+        return connection
+    end
+
+    local function getDropdownFrame(dropdown)
+        if typeof(dropdown.Frame) == "Instance"
+            and dropdown.Frame:IsA("GuiObject")
+        then
+            return dropdown.Frame
+        end
+        if dropdown.__RinnFrame and dropdown.__RinnFrame.Parent then
+            return dropdown.__RinnFrame
+        end
+        if type(dropdown.SetTitle) == "function"
+            and debug
+            and type(debug.getupvalue) == "function"
+        then
+            local ok, first, second = pcall(
+                debug.getupvalue,
+                dropdown.SetTitle,
+                1
+            )
+            local element = type(first) == "table" and first or second
+            if ok
+                and type(element) == "table"
+                and typeof(element.Frame) == "Instance"
+                and element.Frame:IsA("GuiObject")
+            then
+                dropdown.__RinnFrame = element.Frame
+                return element.Frame
+            end
+        end
+        return nil
+    end
+
+    local function pointInside(guiObject)
+        if not guiObject or not guiObject.Parent then
+            return false
+        end
+        local position = guiObject.AbsolutePosition
+        local size = guiObject.AbsoluteSize
+        local mouse = inputService:GetMouseLocation()
+        return mouse.X >= position.X
+            and mouse.X <= position.X + size.X
+            and mouse.Y >= position.Y
+            and mouse.Y <= position.Y + size.Y
+    end
+
+    function hub:CloseDropdowns(except)
+        for dropdown in pairs(self.FixedDropdowns) do
+            if dropdown ~= except
+                and dropdown.Opened
+                and type(dropdown.Close) == "function"
+            then
+                local ok = pcall(dropdown.Close, dropdown)
+                if not ok then
+                    self.FixedDropdowns[dropdown] = nil
+                end
+            end
+        end
+    end
+
+    function hub:FixDropdown(dropdown)
+        if type(dropdown) ~= "table"
+            or dropdown.Type ~= "Dropdown"
+            or self.FixedDropdowns[dropdown]
+            or type(dropdown.Open) ~= "function"
+            or type(dropdown.Close) ~= "function"
+        then
+            return dropdown
+        end
+
+        local originalOpen = dropdown.Open
+        local originalClose = dropdown.Close
+        local owner = self
+        self.FixedDropdowns[dropdown] = true
+        local dropdownFrame = getDropdownFrame(dropdown)
+
+        function dropdown:Open(...)
+            if self.__RinnSuppressOpenUntil
+                and os.clock() <= self.__RinnSuppressOpenUntil
+            then
+                self.__RinnSuppressOpenUntil = nil
+                originalClose(self)
+                return
+            end
+            if self.Opened then
+                originalClose(self)
+                return
+            end
+            owner:CloseDropdowns(self)
+            originalOpen(self, ...)
+        end
+
+        function dropdown:Close(...)
+            if self.Opened and pointInside(getDropdownFrame(self)) then
+                self.__RinnSuppressOpenUntil = os.clock() + 0.25
+            end
+            originalClose(self, ...)
+        end
+
+        if dropdownFrame then
+            dropdownFrame.Active = true
+        end
+        return dropdown
+    end
+
+    function hub:RefreshFixes(cleanArtifacts)
+        for _, key in ipairs({ "GUI", "PopupGUI", "ScrollGUI" }) do
+            local gui = ownGui(self.Fluent[key])
+            if gui then
+                self[key] = gui
+            end
+        end
+        if typeof(self.Window.Root) == "Instance"
+            and self.Window.Root:IsA("GuiObject")
+        then
+            self.Window.Root.Active = true
+        end
+        for _, frame in pairs(self.Fluent.OpenFrames or {}) do
+            if typeof(frame) == "Instance" and frame:IsA("GuiObject") then
+                frame.Active = true
+            end
+        end
+        for _, option in pairs(self.Fluent.Options or {}) do
+            self:FixDropdown(option)
+        end
+        if cleanArtifacts then
+            Bootstrap.CleanupAcrylicArtifacts()
+        end
+    end
+
+    local originalMinimize = window.Minimize
+    function window:Minimize(...)
+        hub:CloseDropdowns()
+        return originalMinimize(self, ...)
+    end
+
+    if typeof(window.Root) == "Instance"
+        and window.Root:IsA("GuiObject")
+    then
+        window.Root.Active = true
+        connect(window.Root:GetPropertyChangedSignal("Visible"), function()
+            if not window.Root.Visible then
+                hub:CloseDropdowns()
+            end
+        end)
+    end
+
+    function hub:AddTab(key, title, icon)
+        assert(self.Tabs[key] == nil, "Rinn's Hub: duplicate tab key " .. tostring(key))
+        local tab = self.Window:AddTab({
+            Title = title or tostring(key),
+            Icon = icon or "solar/widget-bold",
+        })
+        self.Tabs[key] = tab
+        return tab
+    end
+
+    function hub:EnsureDiscordBridge()
+        if not self.DiscordBridge then
+            local bridge = DiscordBridge.new(self)
+            self.DiscordBridge = bridge
+            self.DiscordBridgeTab = self:AddTab(
+                "__DiscordBridge",
+                "Chat",
+                "solar/chat-round-bold"
+            )
+            self:Connect(
+                game:GetService("RunService").Heartbeat,
+                function()
+                    bridge:Update(os.clock())
+                end
+            )
+            self:OnUnload(function()
+                bridge:Destroy()
+            end)
+        end
+        self.DiscordBridge:BuildChat(self.DiscordBridgeTab)
+        self.DiscordBridge:BuildSettings(self.DiscordBridgeTab)
+        return self.DiscordBridge
+    end
+
+    function hub:Connect(signal, callback)
+        assert(
+            typeof(signal) == "RBXScriptSignal",
+            "Rinn's Hub: Connect requires an RBXScriptSignal"
+        )
+        assert(type(callback) == "function", "Rinn's Hub: Connect requires a callback")
+        return connect(signal, callback)
+    end
+
+    function hub:OnUnload(callback)
+        assert(
+            type(callback) == "function",
+            "Rinn's Hub: OnUnload requires a callback"
+        )
+        self.CleanupCallbacks[#self.CleanupCallbacks + 1] = callback
+        return callback
+    end
+
+    function hub:BuildSettings(tab, settings)
+        settings = settings or {}
+        assert(tab ~= nil, "Rinn's Hub: BuildSettings requires a Settings tab")
+
+        if self.SettingsBuilt then
+            return self.InterfaceManager, self.SaveManager
+        end
+        self.SettingsBuilt = true
+
+        local bridge = self:EnsureDiscordBridge()
+        local folder = settings.Folder or ("RinnsHub/" .. self.Id)
+        local InterfaceManager = loadUrl(
+            settings.InterfaceManagerURL or INTERFACE_MANAGER_URL
+        )
+        local SaveManager = settings.Configs == false and nil
+            or loadUrl(settings.SaveManagerURL or SAVE_MANAGER_URL)
+
+        if InterfaceManager then
+            InterfaceManager.Settings.Theme = settings.DefaultTheme
+                or config.Theme
+                or "Rinn"
+            InterfaceManager.Settings.Acrylic = false
+            InterfaceManager:SetLibrary(self.Fluent)
+            InterfaceManager:SetFolder(folder)
+            InterfaceManager:BuildInterfaceSection(tab)
+            pcall(function()
+                InterfaceManager:LoadSettings()
+            end)
+
+            local acrylic = self.Fluent.Options.AcrylicToggle
+            if acrylic and acrylic.Value then
+                acrylic:SetValue(false)
+            end
+            InterfaceManager.Settings.Acrylic = false
+            pcall(function()
+                InterfaceManager:SaveSettings()
+            end)
+            self.InterfaceManager = InterfaceManager
+        end
+
+        if SaveManager then
+            SaveManager:SetLibrary(self.Fluent)
+            SaveManager:SetFolder(settings.ConfigFolder or (folder .. "/Config"))
+            SaveManager:IgnoreThemeSettings()
+            local ignored = {}
+            local seen = {}
+            for _, id in ipairs(settings.IgnoreIndexes or {}) do
+                if not seen[id] then
+                    ignored[#ignored + 1] = id
+                    seen[id] = true
+                end
+            end
+            if bridge and not seen[bridge.URLId] then
+                ignored[#ignored + 1] = bridge.URLId
+                seen[bridge.URLId] = true
+            end
+            if bridge and not seen[bridge.KeyId] then
+                ignored[#ignored + 1] = bridge.KeyId
+                seen[bridge.KeyId] = true
+            end
+            SaveManager:SetIgnoreIndexes(ignored)
+            SaveManager:BuildConfigSection(tab)
+            if settings.LoadAutoload ~= false then
+                SaveManager:LoadAutoloadConfig()
+            end
+            self.SaveManager = SaveManager
+        end
+
+        self:RefreshFixes(true)
+        return InterfaceManager, SaveManager
+    end
+
+    function hub:Notify(title, content, kind, duration)
+        self.Fluent:Notify({
+            Title = title,
+            Content = content,
+            Type = kind or "Info",
+            Duration = duration or 4,
+        })
+    end
+
+    function hub:Callback(callback)
+        assert(type(callback) == "function", "Rinn's Hub: Callback requires a function")
+        return function(...)
+            local arguments = table.pack(...)
+            task.defer(function()
+                if env[stateKey] == self then
+                    callback(table.unpack(arguments, 1, arguments.n))
+                end
+            end)
+        end
+    end
+
+    function hub:Finalize()
+        self:EnsureDiscordBridge()
+        self:RefreshFixes(true)
+        return self
+    end
+
+    function hub:Unload()
+        if env[stateKey] ~= self then
+            return
+        end
+
+        env[stateKey] = nil
+        self.Unloaded = true
+        self:CloseDropdowns()
+        for _, connection in ipairs(self.Connections) do
+            pcall(function()
+                connection:Disconnect()
+            end)
+        end
+        table.clear(self.Connections)
+        for index = #self.CleanupCallbacks, 1, -1 do
+            pcall(self.CleanupCallbacks[index])
+        end
+        table.clear(self.CleanupCallbacks)
+        pcall(function()
+            self.Fluent:Unload()
+        end)
+        local destroyed = {}
+        for _, gui in ipairs(self.OwnedGUIs) do
+            if not destroyed[gui] and gui.Parent then
+                destroyed[gui] = true
+                gui:Destroy()
+            end
+        end
+        table.clear(self.OwnedGUIs)
+        table.clear(self.OwnedGUISet)
+        Bootstrap.CleanupAcrylicArtifacts()
+    end
+
+    env[stateKey] = hub
+    hub:RefreshFixes(true)
+    local lastMaintenance = 0
+    hub:Connect(game:GetService("RunService").Heartbeat, function()
+        local now = os.clock()
+        if now - lastMaintenance >= 1 then
+            lastMaintenance = now
+            hub:RefreshFixes(false)
+        end
+    end)
+    task.defer(function()
+        if env[stateKey] == hub and not hub.DiscordBridge then
+            hub:EnsureDiscordBridge()
+            hub:RefreshFixes(false)
+        end
+    end)
+    return hub
+end
+
+environment().RinnsHubFluentBootstrap = Bootstrap
+return Bootstrap
