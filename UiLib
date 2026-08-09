@@ -9,8 +9,13 @@ local INTERFACE_MANAGER_URL =
 local BRIDGE_FOLDER = "DiscordRobloxBridge"
 local BRIDGE_CONFIG = BRIDGE_FOLDER .. "/client-config.json"
 local BRIDGE_MESSAGE_LIMIT = 40
-local DEFAULT_BRIDGE_URL = ""
-local DEFAULT_BRIDGE_KEY = ""
+local DEFAULT_BRIDGE_URL =
+    "https://ambassador-asking-cameron-montreal.trycloudflare.com"
+local RETIRED_BRIDGE_URLS = {
+    ["https://behavioral-bras-sustainable-checklist.trycloudflare.com"] = true,
+}
+local DEFAULT_BRIDGE_KEY =
+    ""
 
 local function loadUrl(url)
     local ok, result = pcall(function()
@@ -35,8 +40,11 @@ local function executorRequest()
     local env = environment()
     return env.request
         or env.http_request
-        or (type(env.syn) == "table" and env.syn.request)
-        or (type(env.http) == "table" and env.http.request)
+        or (type(env.syn) == "table"
+            and (env.syn.request or env.syn.http_request))
+        or (type(env.http) == "table"
+            and (env.http.request or env.http.Request))
+        or (type(env.fluxus) == "table" and env.fluxus.request)
 end
 
 local DiscordBridge = {}
@@ -73,6 +81,9 @@ function DiscordBridge.new(hub)
         KeyId = hub.Id .. "_BridgeKey",
     }, DiscordBridge)
     self:LoadConfig()
+    if RETIRED_BRIDGE_URLS[normalizeUrl(self.Config.URL)] then
+        self.Config.URL = ""
+    end
     if self.Config.URL == "" then
         self.Config.URL = DEFAULT_BRIDGE_URL
     end
@@ -144,25 +155,42 @@ function DiscordBridge:Request(method, path, body)
             ["content-type"] = "application/json",
             ["x-bridge-secret"] = self.Config.Key,
         },
-        Timeout = 12,
     }
     if body ~= nil then
         requestData.Body = self.HttpService:JSONEncode(body)
     end
 
     local ok, response = pcall(self.RequestFunction, requestData)
+    if ok and type(response) == "string" then
+        response = {
+            Body = response,
+            StatusCode = 200,
+        }
+    end
     if not ok or type(response) ~= "table" then
         return false, tostring(response)
     end
 
     local code = tonumber(
-        response.StatusCode or response.Status or response.status_code
+        response.StatusCode
+            or response.statusCode
+            or response.status_code
+            or response.Code
+            or response.code
+            or response.Status
+            or response.status
     ) or 0
     if code == 0 and response.Success == true then
         code = 200
     end
     local decoded
-    local responseBody = response.Body or response.body or ""
+    local responseBody = response.Body
+        or response.body
+        or response.ResponseBody
+        or response.responseBody
+        or response.Data
+        or response.data
+        or ""
     if type(responseBody) == "table" then
         decoded = responseBody
     elseif type(responseBody) == "string" and responseBody ~= "" then
@@ -308,7 +336,7 @@ function DiscordBridge:Render()
         time.Font = Enum.Font.Gotham
         time.Text = trim(message.timeLabel) ~= ""
                 and trim(message.timeLabel)
-            or string.rep("-", 2) .. ":" .. string.rep("-", 2)
+            or "--:--"
         time.TextColor3 = Color3.fromRGB(139, 147, 159)
         time.TextSize = 9
         time.TextXAlignment = Enum.TextXAlignment.Right
@@ -468,7 +496,12 @@ function DiscordBridge:BuildChat(tab)
         return
     end
     self.ChatBuilt = true
-    panel.Size = UDim2.new(1, 0, 0, 286)
+    panel.Size = UDim2.new(
+        1,
+        0,
+        0,
+        self.Hub.IsMobile and 220 or 286
+    )
     panel.ClipsDescendants = true
     panel.Active = true
     if element.DescLabel then
@@ -660,6 +693,7 @@ function DiscordBridge:CheckHealth(initial)
             table.clear(self.Seen)
             self:Render()
         elseif serverLatest < self.LatestId then
+            -- The relay restarted and its sequence counter began again.
             self.LatestId = 0
             table.clear(self.Messages)
             table.clear(self.Seen)
@@ -784,22 +818,37 @@ function Bootstrap.CleanupAcrylicArtifacts()
     local workspaceService = game:GetService("Workspace")
     local lighting = game:GetService("Lighting")
     local emptyFolders = {}
+    local scannedCameras = {}
     local removed = 0
 
-    for _, instance in ipairs(workspaceService:GetDescendants()) do
-        if isAcrylicPlane(instance) then
-            local parent = instance.Parent
-            instance:Destroy()
-            removed = removed + 1
+    local function cleanCamera(camera)
+        if not camera or scannedCameras[camera] then
+            return
+        end
+        scannedCameras[camera] = true
 
-            if parent
-                and parent:IsA("Folder")
-                and parent.Name == "Folder"
-                and parent.Parent
-                and parent.Parent:IsA("Camera")
-            then
-                emptyFolders[parent] = true
+        -- Fluent's acrylic planes are direct children of a folder parented to
+        -- a Camera. Restricting the scan to that known shape avoids walking an
+        -- entire game's Workspace just to remove UI renderer leftovers.
+        for _, folder in ipairs(camera:GetChildren()) do
+            if folder:IsA("Folder") then
+                for _, instance in ipairs(folder:GetChildren()) do
+                    if isAcrylicPlane(instance) then
+                        instance:Destroy()
+                        removed = removed + 1
+                    end
+                end
+                if folder.Name == "Folder" and #folder:GetChildren() == 0 then
+                    emptyFolders[folder] = true
+                end
             end
+        end
+    end
+
+    cleanCamera(workspaceService.CurrentCamera)
+    for _, instance in ipairs(workspaceService:GetChildren()) do
+        if instance:IsA("Camera") then
+            cleanCamera(instance)
         end
     end
 
@@ -862,70 +911,14 @@ local function registerRinnTheme(Fluent)
     })
 end
 
-local function enableMobileTabScroll(hub)
-    local UserInputService = game:GetService("UserInputService")
-    if not UserInputService.TouchEnabled then
-        return
-    end
-    local window = hub.Fluent and hub.Fluent.Window
-    local holder = window and window.TabHolder
-    if typeof(holder) ~= "Instance" or not holder:IsA("ScrollingFrame") then
-        return
-    end
-
-    holder.Active = true
-    holder.ScrollingEnabled = false
-    holder.ScrollingDirection = Enum.ScrollingDirection.Y
-
-    local activeInput = nil
-    local lastY = 0
-
-    local function withinHolder(position)
-        local origin, size = holder.AbsolutePosition, holder.AbsoluteSize
-        return position.X >= origin.X
-            and position.X <= origin.X + size.X
-            and position.Y >= origin.Y
-            and position.Y <= origin.Y + size.Y
-    end
-
-    local function maxScroll()
-        return math.max(0, holder.AbsoluteCanvasSize.Y - holder.AbsoluteWindowSize.Y)
-    end
-
-    hub:Connect(UserInputService.InputBegan, function(input)
-        if input.UserInputType == Enum.UserInputType.Touch
-            and withinHolder(input.Position)
-        then
-            activeInput = input
-            lastY = input.Position.Y
-        end
-    end)
-
-    hub:Connect(UserInputService.TouchMoved, function(input)
-        if activeInput and input == activeInput then
-            local delta = input.Position.Y - lastY
-            lastY = input.Position.Y
-            local target = math.clamp(
-                holder.CanvasPosition.Y - delta,
-                0,
-                maxScroll()
-            )
-            holder.CanvasPosition = Vector2.new(0, target)
-        end
-    end)
-
-    hub:Connect(UserInputService.TouchEnded, function(input)
-        if input == activeInput then
-            activeInput = nil
-        end
-    end)
-end
-
 function Bootstrap.Start(config)
     config = config or {}
 
     local env = environment()
     local localPlayer = game:GetService("Players").LocalPlayer
+    local inputService = game:GetService("UserInputService")
+    local guiService = game:GetService("GuiService")
+    local workspace = game:GetService("Workspace")
     local coreGui = game:GetService("CoreGui")
     local playerGui = localPlayer:WaitForChild("PlayerGui")
     local id = tostring(config.Id or "Shared")
@@ -940,7 +933,7 @@ function Bootstrap.Start(config)
 
     local staleGuis = {}
     for _, root in ipairs({ coreGui, playerGui }) do
-        for _, instance in ipairs(root:GetDescendants()) do
+        for _, instance in ipairs(root:GetChildren()) do
             if instance:IsA("ScreenGui")
                 and instance:GetAttribute("RinnsHubOwner") == id
             then
@@ -956,17 +949,152 @@ function Bootstrap.Start(config)
 
     registerRinnTheme(Fluent)
 
+    local function cameraViewportSize()
+        local camera = workspace.CurrentCamera
+        local viewport = camera and camera.ViewportSize
+            or Vector2.new(1280, 720)
+        if viewport.X <= 0 or viewport.Y <= 0 then
+            return Vector2.new(1280, 720)
+        end
+        return viewport
+    end
+
+
+    local function viewportSize(screenGui)
+        if screenGui then
+            local ok, absoluteSize = pcall(function()
+                return screenGui.AbsoluteSize
+            end)
+            if ok
+                and typeof(absoluteSize) == "Vector2"
+                and absoluteSize.X > 0
+                and absoluteSize.Y > 0
+            then
+                return absoluteSize
+            end
+        end
+
+        local viewport = cameraViewportSize()
+        local ok, topLeft, bottomRight = pcall(function()
+            local first, second = guiService:GetGuiInset()
+            return first, second
+        end)
+        if ok
+            and typeof(topLeft) == "Vector2"
+            and typeof(bottomRight) == "Vector2"
+        then
+            viewport = Vector2.new(
+                math.max(1, viewport.X - topLeft.X - bottomRight.X),
+                math.max(1, viewport.Y - topLeft.Y - bottomRight.Y)
+            )
+        end
+        return viewport
+    end
+
+    local initialViewport = viewportSize()
+    local touchLayout = config.Mobile == true
+        or (
+            config.Mobile ~= false
+            and inputService.TouchEnabled
+            and (
+                not inputService.MouseEnabled
+                or initialViewport.X < 1100
+                or initialViewport.Y < 700
+            )
+        )
+
+    local function mobileLimits(viewport)
+        local margin = math.max(4, tonumber(config.MobileMargin) or 10)
+        local maximumWidth = math.max(
+            1,
+            math.min(config.MobileMaxWidth or 440, viewport.X - margin * 2)
+        )
+        local maximumHeight = math.max(
+            1,
+            math.min(config.MobileMaxHeight or 360, viewport.Y - margin * 2)
+        )
+        local minimumWidth = math.min(
+            maximumWidth,
+            math.max(1, config.MobileMinWidth or 300)
+        )
+        local minimumHeight = math.min(
+            maximumHeight,
+            math.max(1, config.MobileMinHeight or 220)
+        )
+        return minimumWidth, minimumHeight, maximumWidth, maximumHeight
+    end
+
+    local function mobileSize(viewport, requested, compactTarget)
+        local minimumWidth, minimumHeight, maximumWidth, maximumHeight =
+            mobileLimits(viewport)
+        local width = math.floor(viewport.X * 0.78 + 0.5)
+        local height = math.floor(viewport.Y * 0.8 + 0.5)
+        if typeof(requested) == "UDim2" then
+            width = viewport.X * requested.X.Scale + requested.X.Offset
+            height = viewport.Y * requested.Y.Scale + requested.Y.Offset
+        end
+        if compactTarget then
+            maximumWidth = math.min(
+                maximumWidth,
+                math.max(minimumWidth, math.floor(viewport.X * 0.8 + 0.5))
+            )
+            maximumHeight = math.min(
+                maximumHeight,
+                math.max(minimumHeight, math.floor(viewport.Y * 0.82 + 0.5))
+            )
+        end
+        return UDim2.fromOffset(
+            math.floor(math.clamp(width, minimumWidth, maximumWidth) + 0.5),
+            math.floor(math.clamp(height, minimumHeight, maximumHeight) + 0.5)
+        )
+    end
+
+    local function desktopSizeFor(viewport, requested)
+        local margin = math.max(0, tonumber(config.DesktopMargin) or 8)
+        local maximumWidth = math.max(1, viewport.X - margin * 2)
+        local maximumHeight = math.max(1, viewport.Y - margin * 2)
+        local minimumWidth = math.min(
+            maximumWidth,
+            math.max(1, config.DesktopMinWidth or 470)
+        )
+        local minimumHeight = math.min(
+            maximumHeight,
+            math.max(1, config.DesktopMinHeight or 380)
+        )
+        local width = maximumWidth
+        local height = maximumHeight
+        if typeof(requested) == "UDim2" then
+            width = viewport.X * requested.X.Scale + requested.X.Offset
+            height = viewport.Y * requested.Y.Scale + requested.Y.Offset
+        end
+        return UDim2.fromOffset(
+            math.floor(math.clamp(width, minimumWidth, maximumWidth) + 0.5),
+            math.floor(math.clamp(height, minimumHeight, maximumHeight) + 0.5)
+        )
+    end
+
+    local desktopSize = config.Size or UDim2.fromOffset(600, 510)
+    local windowSize = touchLayout
+            and mobileSize(initialViewport, config.MobileSize, true)
+        or desktopSizeFor(initialViewport, desktopSize)
+    local tabWidth = touchLayout
+            and (config.MobileTabWidth or 96)
+        or (config.TabWidth or 142)
+
     local window = Fluent:CreateWindow({
         Title = config.Title or "Rinn's Hub",
         SubTitle = config.SubTitle or "",
         Version = config.Version or "1.0",
-        TabWidth = config.TabWidth or 142,
-        Size = config.Size or UDim2.fromOffset(600, 510),
+        TabWidth = tabWidth,
+        Size = windowSize,
         Acrylic = false,
         Theme = config.Theme or "Rinn",
         MinimizeKey = config.MinimizeKey or Enum.KeyCode.RightControl,
         Search = config.Search ~= false,
-        Icons = config.Icons or "solar/shield-bold",
+        -- Fluent Modded treats Icons as a large sidebar logo. Keep it opt-in;
+        -- the title-bar icon is the compact default shared by every project.
+        Icons = config.Icons,
+        TitleIcon = config.TitleIcon or "solar/shield-bold",
         UserInfoTop = config.UserInfoTop ~= false,
         UserInfoTitle = config.UserInfoTitle or localPlayer.DisplayName,
         UserInfoSubtitle = config.UserInfoSubtitle or ("@" .. localPlayer.Name),
@@ -986,6 +1114,16 @@ function Bootstrap.Start(config)
         OwnedGUISet = {},
         SettingsBuilt = false,
         Unloaded = false,
+        IsMobile = touchLayout,
+        DesktopSize = desktopSize,
+        MobileSize = config.MobileSize,
+        MobileMinWidth = config.MobileMinWidth or 300,
+        MobileMinHeight = config.MobileMinHeight or 220,
+        MobileMaxWidth = config.MobileMaxWidth or 440,
+        MobileMaxHeight = config.MobileMaxHeight or 360,
+        MobileMargin = math.max(4, tonumber(config.MobileMargin) or 10),
+        MobileLayoutInitialized = false,
+        ContentScrollers = setmetatable({}, { __mode = "k" }),
     }
 
     local guiParent = config.GuiParent or playerGui
@@ -996,6 +1134,15 @@ function Bootstrap.Start(config)
         end
         if gui.Parent ~= guiParent then
             gui.Parent = guiParent
+        end
+        gui.ResetOnSpawn = false
+        if touchLayout then
+            pcall(function()
+                gui.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
+            end)
+            pcall(function()
+                gui.ClipToDeviceSafeArea = true
+            end)
         end
         gui:SetAttribute("RinnsHubOwner", id)
         if not hub.OwnedGUISet[gui] then
@@ -1011,8 +1158,6 @@ function Bootstrap.Start(config)
             hub[key] = gui
         end
     end
-
-    local inputService = game:GetService("UserInputService")
 
     local function connect(signal, callback)
         local connection = signal:Connect(callback)
@@ -1123,7 +1268,37 @@ function Bootstrap.Start(config)
         return dropdown
     end
 
-    function hub:RefreshFixes(cleanArtifacts)
+    function hub:ConfigureContentScroller(scroller)
+        if typeof(scroller) ~= "Instance"
+            or not scroller:IsA("ScrollingFrame")
+        then
+            return
+        end
+        self.ContentScrollers[scroller] = true
+        scroller.Active = true
+        scroller.ScrollingEnabled = true
+        if self.IsMobile then
+            scroller.ScrollBarThickness = math.max(
+                scroller.ScrollBarThickness,
+                4
+            )
+            scroller.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
+        end
+    end
+
+    function hub:RefreshContentScrollers()
+        local holder = self.Window.ContainerHolder
+        if typeof(holder) ~= "Instance" then
+            return
+        end
+        for _, child in ipairs(holder:GetDescendants()) do
+            if child:IsA("ScrollingFrame") then
+                self:ConfigureContentScroller(child)
+            end
+        end
+    end
+
+    function hub:RefreshFixes(cleanArtifacts, refreshContents)
         for _, key in ipairs({ "GUI", "PopupGUI", "ScrollGUI" }) do
             local gui = ownGui(self.Fluent[key])
             if gui then
@@ -1143,15 +1318,754 @@ function Bootstrap.Start(config)
         for _, option in pairs(self.Fluent.Options or {}) do
             self:FixDropdown(option)
         end
+        self:ApplyResponsiveLayout(false, false, refreshContents ~= false)
         if cleanArtifacts then
             Bootstrap.CleanupAcrylicArtifacts()
         end
     end
 
+    function hub:CenterWindow(sizeHint)
+        local root = self.Window.Root
+        if typeof(root) ~= "Instance" or not root:IsA("GuiObject") then
+            return false
+        end
+
+        local viewport = viewportSize(self.GUI)
+        local absoluteSize = root.AbsoluteSize
+        if typeof(sizeHint) == "UDim2" then
+            absoluteSize = Vector2.new(
+                viewport.X * sizeHint.X.Scale + sizeHint.X.Offset,
+                viewport.Y * sizeHint.Y.Scale + sizeHint.Y.Offset
+            )
+        end
+        local target = Vector2.new(
+            math.max(0, (viewport.X - absoluteSize.X) * 0.5)
+                + absoluteSize.X * root.AnchorPoint.X,
+            math.max(0, (viewport.Y - absoluteSize.Y) * 0.5)
+                + absoluteSize.Y * root.AnchorPoint.Y
+        )
+        root.Position = UDim2.fromOffset(
+            math.floor(target.X + 0.5),
+            math.floor(target.Y + 0.5)
+        )
+        self.Window.Position = root.Position
+        self.MobileLayoutInitialized = true
+        if self.IsMobile and root.Visible then
+            self.MobileMenuPosition = root.Position
+        end
+        return true
+    end
+
+    function hub:ClampWindowPosition()
+        local root = self.Window.Root
+        if typeof(root) ~= "Instance" or not root:IsA("GuiObject") then
+            return false
+        end
+
+        local viewport = viewportSize(self.GUI)
+        local size = root.AbsoluteSize
+        if size.X <= 0 or size.Y <= 0 then
+            return false
+        end
+        local margin = self.IsMobile
+                and self.MobileMargin
+            or math.max(0, tonumber(config.DesktopMargin) or 8)
+        local anchor = root.AnchorPoint
+        local anchorPosition = Vector2.new(
+            viewport.X * root.Position.X.Scale + root.Position.X.Offset,
+            viewport.Y * root.Position.Y.Scale + root.Position.Y.Offset
+        )
+        local topLeft = anchorPosition - Vector2.new(
+            size.X * anchor.X,
+            size.Y * anchor.Y
+        )
+        local maximumX = math.max(margin, viewport.X - size.X - margin)
+        local maximumY = math.max(margin, viewport.Y - size.Y - margin)
+        local target = Vector2.new(
+            math.clamp(topLeft.X, margin, maximumX),
+            math.clamp(topLeft.Y, margin, maximumY)
+        )
+        local nextPosition = UDim2.fromOffset(
+            math.floor(target.X + size.X * anchor.X + 0.5),
+            math.floor(target.Y + size.Y * anchor.Y + 0.5)
+        )
+        if root.Position ~= nextPosition then
+            root.Position = nextPosition
+            self.Window.Position = nextPosition
+        end
+        if self.IsMobile and root.Visible then
+            self.MobileMenuPosition = nextPosition
+        end
+        return true
+    end
+
+    function hub:ApplyMobileChrome()
+        if not self.IsMobile then
+            return
+        end
+
+        local tabHolder = self.Window.TabHolder
+        local sidebar = typeof(tabHolder) == "Instance" and tabHolder.Parent
+        if typeof(sidebar) == "Instance" and sidebar:IsA("GuiObject") then
+            local logo = sidebar:FindFirstChild("TabLogoFrame")
+            local userInfoTop = sidebar:FindFirstChild("UserInfoTop")
+            local searchBar = sidebar:FindFirstChild("SearchBar")
+            local userInfoBottom = sidebar:FindFirstChild("UserInfo")
+            local cursor = 0
+
+            if logo and logo:IsA("GuiObject") then
+                local showLogo = config.MobileShowLogo == true
+                logo.Visible = showLogo
+                if showLogo then
+                    logo.Size = UDim2.new(1, 0, 0, 54)
+                    logo.Position = UDim2.fromOffset(0, cursor)
+                    local image = logo:FindFirstChildOfClass("ImageLabel")
+                    if image then
+                        image.Size = UDim2.fromOffset(42, 42)
+                    end
+                    cursor = cursor + 57
+                end
+            end
+
+            if userInfoTop and userInfoTop:IsA("GuiObject") then
+                userInfoTop.Visible = config.MobileShowUserInfo ~= false
+                if userInfoTop.Visible then
+                    userInfoTop.Size = UDim2.new(1, 0, 0, 46)
+                    userInfoTop.Position = UDim2.fromOffset(0, cursor)
+                    cursor = cursor + 49
+                end
+            end
+
+            if searchBar and searchBar:IsA("GuiObject") then
+                searchBar.Visible = config.MobileShowSearch ~= false
+                if searchBar.Visible then
+                    searchBar.Size = UDim2.new(1, -2, 0, 26)
+                    searchBar.Position = UDim2.fromOffset(1, cursor)
+                    cursor = cursor + 29
+                end
+            end
+
+            local bottomOffset = 0
+            if userInfoBottom
+                and userInfoBottom:IsA("GuiObject")
+                and userInfoBottom.Visible
+            then
+                userInfoBottom.Size = UDim2.new(1, 0, 0, 46)
+                userInfoBottom.Position = UDim2.new(0, 0, 1, -46)
+                bottomOffset = 49
+            end
+
+            local sidebarHeight = sidebar.AbsoluteSize.Y
+            if sidebarHeight <= 0 then
+                sidebarHeight = math.max(0, self.Window.Root.AbsoluteSize.Y - 66)
+            end
+            local minimumTabHeight = 56
+            if sidebarHeight - cursor - bottomOffset < minimumTabHeight
+                and userInfoTop
+                and userInfoTop:IsA("GuiObject")
+                and userInfoTop.Visible
+            then
+                userInfoTop.Visible = false
+                cursor = 0
+                if logo and logo:IsA("GuiObject") and logo.Visible then
+                    logo.Position = UDim2.fromOffset(0, cursor)
+                    cursor = cursor + 57
+                end
+                if searchBar
+                    and searchBar:IsA("GuiObject")
+                    and searchBar.Visible
+                then
+                    searchBar.Position = UDim2.fromOffset(1, cursor)
+                    cursor = cursor + 29
+                end
+            end
+            if sidebarHeight - cursor - bottomOffset < minimumTabHeight
+                and searchBar
+                and searchBar:IsA("GuiObject")
+                and searchBar.Visible
+            then
+                searchBar.Visible = false
+                cursor = logo
+                        and logo:IsA("GuiObject")
+                        and logo.Visible
+                        and 57
+                    or 0
+            end
+            if sidebarHeight - cursor - bottomOffset < minimumTabHeight
+                and logo
+                and logo:IsA("GuiObject")
+                and logo.Visible
+            then
+                logo.Visible = false
+                cursor = 0
+            end
+
+            tabHolder.Position = UDim2.fromOffset(0, cursor)
+            tabHolder.Size = UDim2.new(1, 0, 1, -(cursor + bottomOffset))
+        end
+
+        local display = self.Window.TabDisplay
+        if typeof(display) == "Instance" and display:IsA("TextLabel") then
+            display.TextSize = math.min(display.TextSize, 22)
+        end
+
+        local titleBar = self.Window.TitleBar
+        local titleFrame = type(titleBar) == "table" and titleBar.Frame
+        if typeof(titleFrame) == "Instance" then
+            local deviceBadge = titleFrame:FindFirstChild("_DeviceBadge", true)
+            if deviceBadge and deviceBadge:IsA("GuiObject") then
+                deviceBadge.Visible = false
+            end
+        end
+        local maxButton = type(titleBar) == "table" and titleBar.MaxButton
+        local maxFrame = type(maxButton) == "table" and maxButton.Frame
+        if typeof(maxFrame) == "Instance" and maxFrame:IsA("GuiObject") then
+            maxFrame.Visible = false
+            maxFrame.Active = false
+        end
+    end
+
+    function hub:EnsureDesktopTabRail()
+        if self.IsMobile then
+            return
+        end
+        local tabHolder = self.Window.TabHolder
+        local sidebar = typeof(tabHolder) == "Instance" and tabHolder.Parent
+        if typeof(sidebar) ~= "Instance"
+            or not sidebar:IsA("GuiObject")
+            or tabHolder.AbsoluteSize.Y >= 56
+        then
+            return
+        end
+
+        -- Fluent reserves logo/profile/search height before it knows the final
+        -- window size. On a small desktop viewport that can leave the tab rail
+        -- with no visible pixels, so progressively release decorative space.
+        local logo = sidebar:FindFirstChild("TabLogoFrame")
+        local userInfoTop = sidebar:FindFirstChild("UserInfoTop")
+        local searchBar = sidebar:FindFirstChild("SearchBar")
+        local userInfoBottom = sidebar:FindFirstChild("UserInfo")
+        if logo and logo:IsA("GuiObject") then
+            logo.Visible = false
+        end
+
+        local bottomOffset = 0
+        if userInfoBottom
+            and userInfoBottom:IsA("GuiObject")
+            and userInfoBottom.Visible
+        then
+            bottomOffset = math.max(0, userInfoBottom.Size.Y.Offset) + 4
+        end
+        local cursor = 0
+        if userInfoTop
+            and userInfoTop:IsA("GuiObject")
+            and userInfoTop.Visible
+        then
+            userInfoTop.Position = UDim2.fromOffset(0, cursor)
+            cursor = cursor + math.max(0, userInfoTop.Size.Y.Offset) + 4
+        end
+        if searchBar
+            and searchBar:IsA("GuiObject")
+            and searchBar.Visible
+        then
+            searchBar.Position = UDim2.fromOffset(1, cursor)
+            cursor = cursor + math.max(0, searchBar.Size.Y.Offset) + 4
+        end
+
+        local minimumTabHeight = 56
+        if sidebar.AbsoluteSize.Y - cursor - bottomOffset < minimumTabHeight
+            and userInfoTop
+            and userInfoTop:IsA("GuiObject")
+            and userInfoTop.Visible
+        then
+            userInfoTop.Visible = false
+            cursor = 0
+            if searchBar
+                and searchBar:IsA("GuiObject")
+                and searchBar.Visible
+            then
+                searchBar.Position = UDim2.fromOffset(1, 0)
+                cursor = math.max(0, searchBar.Size.Y.Offset) + 4
+            end
+        end
+        if sidebar.AbsoluteSize.Y - cursor - bottomOffset < minimumTabHeight
+            and searchBar
+            and searchBar:IsA("GuiObject")
+            and searchBar.Visible
+        then
+            searchBar.Visible = false
+            cursor = 0
+        end
+        tabHolder.Position = UDim2.fromOffset(0, cursor)
+        tabHolder.Size = UDim2.new(1, 0, 1, -(cursor + bottomOffset))
+    end
+
+    function hub:ApplyResponsiveLayout(forceCenter, resetMobileSize, refreshContents)
+        if self.ResponsiveLayoutBusy then
+            return
+        end
+        local root = self.Window.Root
+        if typeof(root) ~= "Instance" or not root:IsA("GuiObject") then
+            return
+        end
+        self.ResponsiveLayoutBusy = true
+
+        if self.IsMobile then
+            local viewport = viewportSize(self.GUI)
+            local requested
+            if resetMobileSize == true or not self.MobileLayoutInitialized then
+                requested = self.MobileSize
+            else
+                requested = UDim2.fromOffset(
+                    root.AbsoluteSize.X,
+                    root.AbsoluteSize.Y
+                )
+            end
+            local size = mobileSize(
+                viewport,
+                requested,
+                resetMobileSize == true or not self.MobileLayoutInitialized
+            )
+            self.MobileWindowSize = size
+            self.Window.Size = size
+            if root.Size ~= size then
+                root.Size = size
+            end
+            self:ApplyMobileChrome()
+            if forceCenter == true or not self.MobileLayoutInitialized then
+                self:CenterWindow(size)
+            end
+        else
+            local viewport = viewportSize(self.GUI)
+            local size = desktopSizeFor(
+                viewport,
+                UDim2.fromOffset(root.AbsoluteSize.X, root.AbsoluteSize.Y)
+            )
+            self.Window.Size = size
+            if root.Size ~= size then
+                root.Size = size
+            end
+            self:EnsureDesktopTabRail()
+        end
+
+        local tabHolder = self.Window.TabHolder
+        if typeof(tabHolder) == "Instance"
+            and tabHolder:IsA("ScrollingFrame")
+        then
+            tabHolder.Active = true
+            tabHolder.ScrollingEnabled = true
+            tabHolder.ScrollingDirection = Enum.ScrollingDirection.Y
+            tabHolder.AutomaticCanvasSize = Enum.AutomaticSize.Y
+            tabHolder.ScrollBarThickness = self.IsMobile and 5 or 3
+            tabHolder.ScrollBarImageTransparency = self.IsMobile and 0.25 or 0.7
+            tabHolder.ElasticBehavior = self.IsMobile
+                    and Enum.ElasticBehavior.WhenScrollable
+                or Enum.ElasticBehavior.Never
+        end
+
+        if refreshContents then
+            self:RefreshContentScrollers()
+        else
+            for scroller in pairs(self.ContentScrollers) do
+                if scroller.Parent then
+                    self:ConfigureContentScroller(scroller)
+                else
+                    self.ContentScrollers[scroller] = nil
+                end
+            end
+        end
+        if forceCenter ~= true then
+            self:ClampWindowPosition()
+        end
+        self.ResponsiveLayoutBusy = false
+    end
+
+    local contentHolder = window.ContainerHolder
+    if typeof(contentHolder) == "Instance" then
+        connect(contentHolder.DescendantAdded, function(instance)
+            if instance:IsA("ScrollingFrame") then
+                hub:ConfigureContentScroller(instance)
+            end
+        end)
+    end
+
+    if touchLayout
+        and typeof(window.Root) == "Instance"
+        and window.Root:IsA("GuiObject")
+    then
+        local root = window.Root
+        local legacyResizeHandle
+        for _, child in ipairs(root:GetChildren()) do
+            if child:IsA("GuiObject")
+                and child.Size.X.Scale == 0
+                and child.Size.Y.Scale == 0
+                and child.Size.X.Offset >= 16
+                and child.Size.X.Offset <= 28
+                and child.Size.Y.Offset >= 16
+                and child.Size.Y.Offset <= 28
+                and child.Position.X.Scale == 1
+                and child.Position.Y.Scale == 1
+            then
+                legacyResizeHandle = child
+                break
+            end
+        end
+        if legacyResizeHandle then
+            legacyResizeHandle.Visible = false
+            legacyResizeHandle.Active = false
+        end
+
+        local resizeHandle = Instance.new("TextButton")
+        resizeHandle.Name = "RinnsHubMobileResize"
+        resizeHandle.AnchorPoint = Vector2.new(1, 1)
+        resizeHandle.Position = UDim2.fromScale(1, 1)
+        resizeHandle.Size = UDim2.fromOffset(26, 26)
+        resizeHandle.BackgroundTransparency = 1
+        resizeHandle.BorderSizePixel = 0
+        resizeHandle.Text = "◢"
+        resizeHandle.TextColor3 = Color3.fromRGB(180, 188, 202)
+        resizeHandle.TextTransparency = 0.28
+        resizeHandle.TextSize = 11
+        resizeHandle.Font = Enum.Font.GothamBold
+        resizeHandle.AutoButtonColor = false
+        resizeHandle.Active = true
+        resizeHandle.ZIndex = 50
+        resizeHandle.Parent = root
+        hub.MobileResizeHandle = resizeHandle
+
+        local resizeInput
+        local resizeStart = Vector2.zero
+        local resizeSize = Vector2.zero
+
+        connect(resizeHandle.InputBegan, function(input)
+            if input.UserInputType ~= Enum.UserInputType.Touch
+                and input.UserInputType ~= Enum.UserInputType.MouseButton1
+            then
+                return
+            end
+            resizeInput = input
+            resizeStart = Vector2.new(input.Position.X, input.Position.Y)
+            resizeSize = root.AbsoluteSize
+        end)
+
+        connect(inputService.InputChanged, function(input)
+            if not resizeInput then
+                return
+            end
+            local isPointer = input == resizeInput
+                or (
+                    resizeInput.UserInputType == Enum.UserInputType.MouseButton1
+                    and input.UserInputType == Enum.UserInputType.MouseMovement
+                )
+            if not isPointer then
+                return
+            end
+
+            local pointer = Vector2.new(input.Position.X, input.Position.Y)
+            local delta = pointer - resizeStart
+            local viewport = viewportSize(hub.GUI)
+            local minimumWidth, minimumHeight, maximumWidth, maximumHeight =
+                mobileLimits(viewport)
+            local size = UDim2.fromOffset(
+                math.floor(math.clamp(
+                    resizeSize.X + delta.X,
+                    minimumWidth,
+                    maximumWidth
+                ) + 0.5),
+                math.floor(math.clamp(
+                    resizeSize.Y + delta.Y,
+                    minimumHeight,
+                    maximumHeight
+                ) + 0.5)
+            )
+            hub.MobileWindowSize = size
+            window.Size = size
+            root.Size = size
+            hub:ApplyMobileChrome()
+            hub:ClampWindowPosition()
+        end)
+
+        connect(inputService.InputEnded, function(input)
+            local ended = input == resizeInput
+                or (
+                    resizeInput
+                    and resizeInput.UserInputType
+                        == Enum.UserInputType.MouseButton1
+                    and input.UserInputType == Enum.UserInputType.MouseButton1
+                )
+            if ended then
+                resizeInput = nil
+                hub:ApplyResponsiveLayout(false, false, false)
+            end
+        end)
+
+        connect(inputService.InputEnded, function(input)
+            if input.UserInputType == Enum.UserInputType.Touch
+                or input.UserInputType == Enum.UserInputType.MouseButton1
+            then
+                task.defer(function()
+                    if not hub.Unloaded and root.Parent then
+                        hub:ClampWindowPosition()
+                    end
+                end)
+            end
+        end)
+    end
+
+    if not touchLayout
+        and typeof(window.Root) == "Instance"
+        and window.Root:IsA("GuiObject")
+    then
+        connect(inputService.InputEnded, function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch
+            then
+                task.defer(function()
+                    if not hub.Unloaded and window.Root.Parent then
+                        hub:ApplyResponsiveLayout(false, false, false)
+                    end
+                end)
+            end
+        end)
+    end
+
     local originalMinimize = window.Minimize
+    local mobileRestoreGui
+    local mobileRestoreButton
+
+    function hub:SetMobileRestoreVisible(visible)
+        if mobileRestoreGui then
+            mobileRestoreGui.Enabled = visible == true
+                and self.IsMobile
+                and not self.Unloaded
+        end
+    end
+
+    function hub:ClampMobileRestoreButton()
+        if not mobileRestoreButton then
+            return
+        end
+        local viewport = viewportSize(mobileRestoreGui)
+        local size = mobileRestoreButton.AbsoluteSize
+        local position = Vector2.new(
+            viewport.X * mobileRestoreButton.Position.X.Scale
+                + mobileRestoreButton.Position.X.Offset,
+            viewport.Y * mobileRestoreButton.Position.Y.Scale
+                + mobileRestoreButton.Position.Y.Offset
+        )
+        local margin = 8
+        local target = Vector2.new(
+            math.clamp(
+                position.X,
+                margin,
+                math.max(margin, viewport.X - size.X - margin)
+            ),
+            math.clamp(
+                position.Y,
+                margin,
+                math.max(margin, viewport.Y - size.Y - margin)
+            )
+        )
+        mobileRestoreButton.Position = UDim2.fromOffset(target.X, target.Y)
+    end
+
+    function hub:RestoreMobileMenu()
+        local root = self.Window.Root
+        if typeof(root) ~= "Instance" or not root:IsA("GuiObject") then
+            return false
+        end
+        if root.Visible then
+            self:SetMobileRestoreVisible(false)
+            return true
+        end
+
+        local savedPosition = self.MobileMenuPosition
+        local ok = pcall(originalMinimize, self.Window)
+        if ok and savedPosition then
+            task.defer(function()
+                if not self.Unloaded and root.Parent and root.Visible then
+                    root.Position = savedPosition
+                    self:ClampWindowPosition()
+                end
+            end)
+        end
+        task.defer(function()
+            if not self.Unloaded and root.Parent then
+                self:SetMobileRestoreVisible(not root.Visible)
+            end
+        end)
+        return ok
+    end
+
+    if touchLayout then
+        mobileRestoreGui = Instance.new("ScreenGui")
+        mobileRestoreGui.Name = "RinnsHubMobileRestore_" .. id
+        mobileRestoreGui.ResetOnSpawn = false
+        mobileRestoreGui.IgnoreGuiInset = false
+        mobileRestoreGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        mobileRestoreGui.DisplayOrder = (hub.GUI and hub.GUI.DisplayOrder or 100) + 20
+        mobileRestoreGui.Enabled = false
+        ownGui(mobileRestoreGui)
+
+        mobileRestoreButton = Instance.new("TextButton")
+        mobileRestoreButton.Name = "RestoreButton"
+        mobileRestoreButton.AnchorPoint = Vector2.zero
+        mobileRestoreButton.Position = UDim2.new(1, -48, 0, 52)
+        mobileRestoreButton.Size = UDim2.fromOffset(38, 38)
+        mobileRestoreButton.BackgroundColor3 = config.UserInfoColor
+            or Color3.fromRGB(106, 75, 255)
+        mobileRestoreButton.BackgroundTransparency = 0.08
+        mobileRestoreButton.Text = "RH"
+        mobileRestoreButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+        mobileRestoreButton.TextSize = 12
+        mobileRestoreButton.Font = Enum.Font.GothamBold
+        mobileRestoreButton.AutoButtonColor = true
+        mobileRestoreButton.Active = true
+        mobileRestoreButton.ZIndex = 100
+        mobileRestoreButton.Parent = mobileRestoreGui
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0.35, 0)
+        corner.Parent = mobileRestoreButton
+
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(255, 255, 255)
+        stroke.Transparency = 0.55
+        stroke.Thickness = 1
+        stroke.Parent = mobileRestoreButton
+
+        hub.MobileRestoreGUI = mobileRestoreGui
+        hub.MobileRestoreButton = mobileRestoreButton
+
+        local dragInput
+        local dragStart = Vector2.zero
+        local buttonStart = Vector2.zero
+        local dragged = false
+
+        connect(mobileRestoreButton.InputBegan, function(input)
+            if input.UserInputType ~= Enum.UserInputType.Touch
+                and input.UserInputType ~= Enum.UserInputType.MouseButton1
+            then
+                return
+            end
+            dragInput = input
+            dragStart = Vector2.new(input.Position.X, input.Position.Y)
+            local viewport = viewportSize(mobileRestoreGui)
+            buttonStart = Vector2.new(
+                viewport.X * mobileRestoreButton.Position.X.Scale
+                    + mobileRestoreButton.Position.X.Offset,
+                viewport.Y * mobileRestoreButton.Position.Y.Scale
+                    + mobileRestoreButton.Position.Y.Offset
+            )
+            dragged = false
+        end)
+
+        connect(inputService.InputChanged, function(input)
+            if not dragInput then
+                return
+            end
+            local isPointer = input == dragInput
+                or (
+                    dragInput.UserInputType == Enum.UserInputType.MouseButton1
+                    and input.UserInputType == Enum.UserInputType.MouseMovement
+                )
+            if not isPointer then
+                return
+            end
+
+            local pointer = Vector2.new(input.Position.X, input.Position.Y)
+            local delta = pointer - dragStart
+            if not dragged and delta.Magnitude >= 7 then
+                dragged = true
+            end
+            if not dragged then
+                return
+            end
+
+            local viewport = viewportSize(mobileRestoreGui)
+            local size = mobileRestoreButton.AbsoluteSize
+            local margin = 8
+            local target = Vector2.new(
+                math.clamp(
+                    buttonStart.X + delta.X,
+                    margin,
+                    math.max(margin, viewport.X - size.X - margin)
+                ),
+                math.clamp(
+                    buttonStart.Y + delta.Y,
+                    margin,
+                    math.max(margin, viewport.Y - size.Y - margin)
+                )
+            )
+            mobileRestoreButton.Position = UDim2.fromOffset(target.X, target.Y)
+        end)
+
+        connect(inputService.InputEnded, function(input)
+            if input ~= dragInput then
+                return
+            end
+            local shouldRestore = not dragged
+            dragInput = nil
+            dragged = false
+            if shouldRestore then
+                hub:RestoreMobileMenu()
+            end
+        end)
+    end
+
+    local cameraViewportConnection
+    local viewportUpdateQueued = false
+    local function updateForViewport()
+        if viewportUpdateQueued or hub.Unloaded then
+            return
+        end
+        viewportUpdateQueued = true
+        task.defer(function()
+            viewportUpdateQueued = false
+            if not hub.Unloaded then
+                hub:ApplyResponsiveLayout(false, false, false)
+                hub:ClampMobileRestoreButton()
+            end
+        end)
+    end
+    local function bindCurrentCamera()
+        if cameraViewportConnection then
+            cameraViewportConnection:Disconnect()
+            cameraViewportConnection = nil
+        end
+        local camera = workspace.CurrentCamera
+        if camera then
+            cameraViewportConnection = connect(
+                camera:GetPropertyChangedSignal("ViewportSize"),
+                updateForViewport
+            )
+        end
+        updateForViewport()
+    end
+    connect(workspace:GetPropertyChangedSignal("CurrentCamera"), bindCurrentCamera)
+    bindCurrentCamera()
+
     function window:Minimize(...)
         hub:CloseDropdowns()
-        return originalMinimize(self, ...)
+        local root = self.Root
+        if hub.IsMobile
+            and typeof(root) == "Instance"
+            and root:IsA("GuiObject")
+            and root.Visible
+        then
+            hub.MobileMenuPosition = root.Position
+        end
+        local results = table.pack(originalMinimize(self, ...))
+        task.defer(function()
+            if not hub.Unloaded
+                and typeof(root) == "Instance"
+                and root:IsA("GuiObject")
+                and root.Parent
+            then
+                hub:SetMobileRestoreVisible(not root.Visible)
+            end
+        end)
+        return table.unpack(results, 1, results.n)
     end
 
     if typeof(window.Root) == "Instance"
@@ -1161,7 +2075,15 @@ function Bootstrap.Start(config)
         connect(window.Root:GetPropertyChangedSignal("Visible"), function()
             if not window.Root.Visible then
                 hub:CloseDropdowns()
+            elseif hub.IsMobile and hub.MobileMenuPosition then
+                window.Root.Position = hub.MobileMenuPosition
+                task.defer(function()
+                    if not hub.Unloaded and window.Root.Parent then
+                        hub:ClampWindowPosition()
+                    end
+                end)
             end
+            hub:SetMobileRestoreVisible(not window.Root.Visible)
         end)
     end
 
@@ -1176,26 +2098,46 @@ function Bootstrap.Start(config)
     end
 
     function hub:EnsureDiscordBridge()
-        if not self.DiscordBridge then
-            local bridge = DiscordBridge.new(self)
-            self.DiscordBridge = bridge
-            self.DiscordBridgeTab = self:AddTab(
-                "__DiscordBridge",
-                "Chat",
-                "solar/chat-round-bold"
-            )
-            self:Connect(
-                game:GetService("RunService").Heartbeat,
-                function()
-                    bridge:Update(os.clock())
-                end
-            )
-            self:OnUnload(function()
-                bridge:Destroy()
-            end)
+        if self.BridgeBuilding then
+            repeat
+                task.wait()
+            until not self.BridgeBuilding or self.Unloaded
         end
-        self.DiscordBridge:BuildChat(self.DiscordBridgeTab)
-        self.DiscordBridge:BuildSettings(self.DiscordBridgeTab)
+        if self.Unloaded then
+            return self.DiscordBridge
+        end
+        if not self.DiscordBridge then
+            self.BridgeBuilding = true
+            local ok, result = pcall(function()
+                local tab = self.Tabs.__DiscordBridge or self:AddTab(
+                    "__DiscordBridge",
+                    "Chat",
+                    "solar/chat-round-bold"
+                )
+                local bridge = DiscordBridge.new(self)
+                self.DiscordBridgeTab = tab
+                self.DiscordBridge = bridge
+                self:OnUnload(function()
+                    bridge:Destroy()
+                end)
+                task.spawn(function()
+                    while not bridge.Destroyed and not self.Unloaded do
+                        bridge:Update(os.clock())
+                        task.wait(self.IsMobile and 0.35 or 0.25)
+                    end
+                end)
+                return bridge
+            end)
+            self.BridgeBuilding = false
+            if not ok then
+                warn("Rinn's Hub bridge startup:", result)
+                return nil
+            end
+        end
+        if self.DiscordBridge and self.DiscordBridgeTab then
+            self.DiscordBridge:BuildChat(self.DiscordBridgeTab)
+            self.DiscordBridge:BuildSettings(self.DiscordBridgeTab)
+        end
         return self.DiscordBridge
     end
 
@@ -1285,7 +2227,7 @@ function Bootstrap.Start(config)
             self.SaveManager = SaveManager
         end
 
-        self:RefreshFixes(true)
+        self:RefreshFixes(false, true)
         return InterfaceManager, SaveManager
     end
 
@@ -1312,7 +2254,7 @@ function Bootstrap.Start(config)
 
     function hub:Finalize()
         self:EnsureDiscordBridge()
-        self:RefreshFixes(true)
+        self:RefreshFixes(false, true)
         return self
     end
 
@@ -1350,20 +2292,18 @@ function Bootstrap.Start(config)
     end
 
     env[stateKey] = hub
-    hub:RefreshFixes(true)
-    enableMobileTabScroll(hub)
-    local lastMaintenance = 0
-    hub:Connect(game:GetService("RunService").Heartbeat, function()
-        local now = os.clock()
-        if now - lastMaintenance >= 1 then
-            lastMaintenance = now
-            hub:RefreshFixes(false)
-        end
-    end)
+    hub:RefreshFixes(false, true)
     task.defer(function()
         if env[stateKey] == hub and not hub.DiscordBridge then
             hub:EnsureDiscordBridge()
-            hub:RefreshFixes(false)
+            hub:RefreshFixes(false, true)
+        end
+    end)
+    task.delay(0.75, function()
+        if env[stateKey] == hub and not hub.Unloaded then
+            -- One delayed pass catches UI objects produced by deferred Fluent
+            -- callbacks without keeping a permanent maintenance heartbeat.
+            hub:RefreshFixes(false, false)
         end
     end)
     return hub
